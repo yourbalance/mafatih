@@ -1,0 +1,2087 @@
+name: Build Offline Mafatih APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. دریافت مخزن
+        uses: actions/checkout@v4
+
+      - name: 2. ساخت خودکار تمام فایل‌های اپلیکیشن
+        run: |
+          mkdir -p scripts www
+
+          cat << 'EOF_PACKAGE_JSON' > package.json
+          {
+            "name": "mafatih-offline",
+            "version": "1.2.0",
+            "description": "اپلیکیشن آفلاین مفاتیح الجنان با قابلیت افزودن دعا و لیست دلخواه",
+            "private": true,
+            "scripts": {
+              "sync": "npx cap sync android"
+            },
+            "dependencies": {
+              "@capacitor/android": "^6.1.2",
+              "@capacitor/core": "^6.1.2",
+              "@capacitor/splash-screen": "^6.0.2"
+            },
+            "devDependencies": {
+              "@capacitor/assets": "^3.0.5",
+              "@capacitor/cli": "^6.1.2"
+            }
+          }
+          EOF_PACKAGE_JSON
+
+          cat << 'EOF_CAPACITOR_CONFIG_JSON' > capacitor.config.json
+          {
+            "appId": "ir.personal.mafatih",
+            "appName": "مفاتیح الجنان",
+            "webDir": "www",
+            "android": {
+              "allowMixedContent": true,
+              "backgroundColor": "#0b4a36"
+            },
+            "plugins": {
+              "SplashScreen": {
+                "launchShowDuration": 1500,
+                "launchAutoHide": true,
+                "launchFadeOutDuration": 300,
+                "backgroundColor": "#0b4a36",
+                "androidSplashResourceName": "splash",
+                "androidScaleType": "CENTER_CROP",
+                "showSpinner": false,
+                "splashFullScreen": true,
+                "splashImmersive": false
+              }
+            }
+          }
+          EOF_CAPACITOR_CONFIG_JSON
+
+          cat << 'EOF_SCRIPTS_BUILD_MAFATIH_DB_PY' > scripts/build_mafatih_db.py
+          import concurrent.futures
+          import html
+          import json
+          import re
+          import sqlite3
+          import sys
+          import tempfile
+          import urllib.parse
+          import xml.etree.ElementTree as ET
+          import zipfile
+          from pathlib import Path
+
+          import requests
+          from bs4 import BeautifulSoup
+
+          ROOT_DIR = Path(__file__).resolve().parent.parent
+          OUTPUT_FILE = ROOT_DIR / "www" / "data" / "mafatih.json"
+          RAW_LOCAL_DIR = ROOT_DIR / "raw_db"
+
+          ARABIC_PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")
+          DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+          PERSIAN_ONLY_RE = re.compile(r"[پچژگک]")
+          HTML_BREAK_RE = re.compile(r"(?i)<\s*(br\s*/?|/p|/div|/li|/tr|h[1-6][^>]*)>")
+          HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+          SESSION = requests.Session()
+          SESSION.headers.update({
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept-Language": "fa-IR,fa;q=0.9,ar;q=0.8,en;q=0.5",
+          })
+
+
+          def has_fa_ar(text: str) -> bool:
+              return bool(text and ARABIC_PERSIAN_RE.search(text))
+
+
+          def normalize_simple(text: str) -> str:
+              if not text:
+                  return ""
+              t = DIACRITICS_RE.sub("", str(text))
+              t = t.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک")
+              t = re.sub(r"[أإآٱ]", "ا", t)
+              return t.strip()
+
+
+          def clean_text(raw) -> str:
+              if raw is None:
+                  return ""
+              text = str(raw)
+              text = HTML_BREAK_RE.sub("\n", text)
+              text = HTML_TAG_RE.sub(" ", text)
+              text = html.unescape(text)
+              lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+              return "\n".join(line for line in lines if line).strip()
+
+
+          def guess_category(title: str, bab: str = "") -> str:
+              combined = normalize_simple(f"{title} {bab}")
+              if any(k in combined for k in ["زیارت", "زیارات", "عاشورا", "جامعه", "امین الله", "آل یاسین", "وارث", "اربعین", "ناحیه"]):
+                  return "زیارات"
+              if any(k in combined for k in ["تعقیب", "نماز ", "تسبیحات", "نافل", "سجده شکر"]):
+                  return "تعقیبات"
+              if any(k in combined for k in ["اعمال", "ماه ", "رمضان", "رجب", "شعبان", "محرم", "ذیحجه", "ذی الحجه", "شب جمعه", "روز جمعه", "شب قدر", "عرفه", "عید"]):
+                  return "اعمال"
+              return "دعاها"
+
+
+          def looks_arabic(text: str) -> bool:
+              if not text:
+                  return False
+              # اگر اعراب زیاد دارد یا حروف اختصاصی فارسی ندارد و کلمات دعایی عربی دارد
+              diac_count = len(DIACRITICS_RE.findall(text))
+              if len(text) > 10 and (diac_count / len(text)) >= 0.08:
+                  return True
+              if not PERSIAN_ONLY_RE.search(text) and any(w in text for w in ["اللهم", "اَللّٰهُمَّ", "بِسْمِ", "يا ", "يَا ", "السَّلامُ", "سُبْحانَ"]):
+                  return True
+              return False
+
+
+          def build_verses_from_paragraphs(paragraphs: list[str]) -> list[dict]:
+              """جفت‌کردن هوشمند فرازهای عربی و ترجمه فارسی پشت‌سرهم."""
+              clean_p = [p.strip() for p in paragraphs if p and len(p.strip()) >= 3 and has_fa_ar(p)]
+              if not clean_p:
+                  return []
+              verses = []
+              i = 0
+              while i < len(clean_p):
+                  cur = clean_p[i]
+                  if looks_arabic(cur) and i + 1 < len(clean_p) and not looks_arabic(clean_p[i + 1]):
+                      verses.append({"ar": cur, "fa": clean_p[i + 1]})
+                      i += 2
+                  elif looks_arabic(cur):
+                      verses.append({"ar": cur, "fa": ""})
+                      i += 1
+                  else:
+                      verses.append({"ar": "", "fa": cur})
+                      i += 1
+              return verses
+
+
+          # =========================================================
+          # منبع ۱: سایت رسمی مفاتیح الجنان استاد انصاریان (erfan.ir)
+          # =========================================================
+
+          def fetch_url(url: str, timeout: int = 18) -> str | None:
+              for attempt in range(2):
+                  try:
+                      r = SESSION.get(url, timeout=timeout)
+                      if r.status_code == 200 and r.text:
+                          r.encoding = r.apparent_encoding or "utf-8"
+                          return r.text
+                  except Exception:
+                      pass
+              return None
+
+
+          def parse_erfan_dua_page(url: str, bab: str) -> dict | None:
+              html_text = fetch_url(url)
+              if not html_text:
+                  return None
+
+              soup = BeautifulSoup(html_text, "html.parser")
+              for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form", "iframe", "noscript"]):
+                  tag.decompose()
+
+              # عنوان دعا
+              title = ""
+              h1 = soup.find("h1")
+              if h1:
+                  title = clean_text(h1.get_text())
+              if not title and soup.title:
+                  title = clean_text(soup.title.get_text())
+              title = re.sub(r"\s*[-|–]\s*(پایگاه اطلاع رسانی|استاد حسین انصاریان|مفاتیح الجنان|کلیات مفاتیح).*$", "", title).strip()
+              if not title or len(title) < 2:
+                  return None
+
+              # پیدا کردن ظرف اصلی متن دعا
+              candidates = soup.select("article, main, .content, .mafatih-content, .dua-content, .post-content, .entry-content, #content, .card-body")
+              container = None
+              best_len = 0
+              for c in candidates:
+                  t_len = len(clean_text(c.get_text()))
+                  if t_len > best_len:
+                      best_len = t_len
+                      container = c
+              if container is None:
+                  container = soup.body or soup
+
+              # استخراج پاراگراف‌ها (فیلتر کردن متن‌های کوتاه منو/دکمه)
+              paragraphs = []
+              seen_p = set()
+              for node in container.find_all(["p", "div", "li"]):
+                  # فقط گره‌هایی که فرزند بلوکی ندارند (برگ‌ها)
+                  if node.find(["p", "div", "table", "ul", "ol"]):
+                      continue
+                  txt = clean_text(node.get_text())
+                  if len(txt) < 12 or not has_fa_ar(txt):
+                      continue
+                  if any(skip in txt for skip in ["انتخاب صوت", "پخش صوت", "کپی لینک", "اشتراک گذاری", "دانلود صوت", "جستجو در مفاتیح", "ارتباط با ما"]):
+                      continue
+                  if txt not in seen_p:
+                      seen_p.add(txt)
+                      paragraphs.append(txt)
+
+              verses = build_verses_from_paragraphs(paragraphs)
+              total_chars = sum(len(v["ar"]) + len(v["fa"]) for v in verses)
+              if not verses or total_chars < 60:
+                  return None
+
+              m_id = re.search(r"mafatih(\d+)", url)
+              item_id = f"erfan_{m_id.group(1)}" if m_id else f"erfan_{abs(hash(url)) % 1000000}"
+
+              return {
+                  "id": item_id,
+                  "title": title,
+                  "category": guess_category(title, bab),
+                  "bab": bab,
+                  "verses": verses,
+              }
+
+
+          def crawl_erfan_mafatih() -> list[dict]:
+              print("\n========== منبع ۱: دریافت مفاتیح الجنان از erfan.ir ==========")
+              seed_urls = [
+                  ("مفاتیح الجنان", "https://erfan.ir/farsi/mafatih/%D9%85%D9%81%D8%A7%D8%AA%DB%8C%D8%AD-%D8%A7%D9%84%D8%AC%D9%86%D8%A7%D9%86"),
+                  ("باب اول: ادعیه", "https://erfan.ir/farsi/mafatih/index/1"),
+                  ("باب دوم: اعمال سال", "https://erfan.ir/farsi/mafatih/index/2"),
+                  ("باب سوم: زیارات", "https://erfan.ir/farsi/mafatih/index/3"),
+                  ("ملحقات مفاتیح", "https://erfan.ir/farsi/mafatih/index/4"),
+                  ("ملحقات دوم", "https://erfan.ir/farsi/mafatih/index/5"),
+                  ("باقیات الصالحات", "https://erfan.ir/farsi/mafatih/index/6"),
+              ]
+
+              visited_index = set()
+              index_queue = list(seed_urls)
+              dua_links: dict[str, str] = {}  # url -> bab
+
+              # پیمایش فهرست‌ها (حداکثر ۶۰ صفحه فهرست)
+              while index_queue and len(visited_index) < 60:
+                  bab_label, idx_url = index_queue.pop(0)
+                  if idx_url in visited_index:
+                      continue
+                  visited_index.add(idx_url)
+
+                  page_html = fetch_url(idx_url, timeout=15)
+                  if not page_html:
+                      continue
+
+                  soup = BeautifulSoup(page_html, "html.parser")
+                  for a in soup.find_all("a", href=True):
+                      href = urllib.parse.urljoin("https://erfan.ir", a["href"].strip())
+                      link_txt = clean_text(a.get_text())
+                      if re.search(r"erfan\.ir/mafatih\d+", href):
+                          if href not in dua_links:
+                              dua_links[href] = bab_label
+                      elif "/farsi/mafatih/index/" in href and href not in visited_index:
+                          index_queue.append((link_txt or bab_label, href))
+
+              print(f"تعداد لینک دعاهای پیدا شده در erfan.ir: {len(dua_links)}")
+              if not dua_links:
+                  return []
+
+              items = []
+              link_pairs = list(dua_links.items())[:550]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                  futures = [ex.submit(parse_erfan_dua_page, url, bab) for url, bab in link_pairs]
+                  for fut in concurrent.futures.as_completed(futures):
+                      try:
+                          rec = fut.result()
+                          if rec:
+                              items.append(rec)
+                      except Exception:
+                          pass
+
+              print(f"تعداد دعاهای استخراج‌شده از erfan.ir: {len(items)}")
+              return items
+
+
+          # =========================================================
+          # منبع ۲: پارسر استاندارد EPUB (برای کتابخانه قائمیه یا فایل محلی)
+          # =========================================================
+
+          def parse_epub_file(epub_path: Path) -> list[dict]:
+              print(f"\n[EPUB] در حال پردازش کتاب: {epub_path.name}")
+              items: list[dict] = []
+              try:
+                  with zipfile.ZipFile(epub_path, "r") as z:
+                      names = z.namelist()
+                      html_files = sorted(
+                          n for n in names
+                          if n.lower().endswith((".xhtml", ".html", ".htm"))
+                          and not any(skip in n.lower() for skip in ["toc", "nav", "cover", "titlepage", "copyright"])
+                      )
+
+                      # خواندن ترتیب صحیح از OPF در صورت وجود
+                      opf_files = [n for n in names if n.lower().endswith(".opf")]
+                      if opf_files:
+                          try:
+                              opf_path = opf_files[0]
+                              opf_dir = str(Path(opf_path).parent)
+                              opf_root = ET.fromstring(z.read(opf_path))
+                              manifest = {}
+                              for elem in opf_root.iter():
+                                  if elem.tag.endswith("item") and elem.attrib.get("id") and elem.attrib.get("href"):
+                                      href = elem.attrib["href"]
+                                      full = f"{opf_dir}/{href}" if opf_dir and opf_dir != "." else href
+                                      manifest[elem.attrib["id"]] = full
+                              ordered = []
+                              for elem in opf_root.iter():
+                                  if elem.tag.endswith("itemref") and elem.attrib.get("idref") in manifest:
+                                      p = manifest[elem.attrib["idref"]]
+                                      if p in names:
+                                          ordered.append(p)
+                              if ordered:
+                                  html_files = ordered
+                          except Exception:
+                              pass
+
+                      current_bab = "مفاتیح الجنان"
+                      sec_counter = 0
+
+                      for hf in html_files:
+                          raw = z.read(hf).decode("utf-8", errors="replace")
+                          soup = BeautifulSoup(raw, "html.parser")
+                          for tag in soup(["script", "style"]):
+                              tag.decompose()
+
+                          body = soup.body or soup
+                          cur_title = ""
+                          cur_paras: list[str] = []
+
+                          def flush_section():
+                              nonlocal sec_counter
+                              if cur_title and cur_paras:
+                                  verses = build_verses_from_paragraphs(cur_paras)
+                                  total_len = sum(len(v["ar"]) + len(v["fa"]) for v in verses)
+                                  if verses and total_len >= 50:
+                                      sec_counter += 1
+                                      items.append({
+                                          "id": f"epub_{sec_counter}",
+                                          "title": cur_title,
+                                          "category": guess_category(cur_title, current_bab),
+                                          "bab": current_bab,
+                                          "verses": verses,
+                                      })
+
+                          for el in body.find_all(["h1", "h2", "h3", "h4", "p", "div"]):
+                              if el.name == "div" and el.find(["p", "div", "h1", "h2", "h3", "h4"]):
+                                  continue
+                              txt = clean_text(el.get_text())
+                              if not txt or not has_fa_ar(txt):
+                                  continue
+
+                              if el.name == "h1":
+                                  flush_section()
+                                  current_bab = txt
+                                  cur_title = txt
+                                  cur_paras = []
+                              elif el.name in ("h2", "h3", "h4"):
+                                  flush_section()
+                                  cur_title = txt
+                                  cur_paras = []
+                              else:
+                                  if not cur_title:
+                                      cur_title = current_bab
+                                  cur_paras.append(txt)
+
+                          flush_section()
+
+              except Exception as e:
+                  print(f"  خطا در پردازش EPUB: {e}")
+
+              print(f"  نتیجه استخراج از EPUB: {len(items)} بخش/دعا")
+              return items
+
+
+          def fetch_lohedana_epub() -> list[dict]:
+              print("\n========== منبع ۲: دریافت EPUB مفاتیح از کتابخانه قائمیه (lohedana.ir) ==========")
+              book_pages = [
+                  "https://lohedana.ir/books/10831",  # کلیات مفاتیح الجنان در پایان باقیات الصالحات
+                  "https://lohedana.ir/books/13714",  # مفاتیح الجنان جدید (نگارش آسان)
+              ]
+              for page_url in book_pages:
+                  page_html = fetch_url(page_url, timeout=20)
+                  if not page_html:
+                      print(f"  عدم دسترسی به {page_url}")
+                      continue
+
+                  soup = BeautifulSoup(page_html, "html.parser")
+                  epub_url = None
+                  for a in soup.find_all("a", href=True):
+                      href = a["href"].strip()
+                      txt = clean_text(a.get_text()).lower()
+                      if ".epub" in href.lower() or "epub" in txt:
+                          epub_url = urllib.parse.urljoin(page_url, href)
+                          break
+
+                  if not epub_url:
+                      print(f"  لینک EPUB در {page_url} پیدا نشد")
+                      continue
+
+                  print(f"  در حال دانلود EPUB از: {epub_url}")
+                  try:
+                      r = SESSION.get(epub_url, timeout=60)
+                      if r.status_code == 200 and len(r.content) > 50_000:
+                          with tempfile.NamedTemporaryFile(suffix=".epub", delete=False) as tf:
+                              tf.write(r.content)
+                              tmp_epub = Path(tf.name)
+                          try:
+                              items = parse_epub_file(tmp_epub)
+                              if len(items) >= 40:
+                                  return items
+                          finally:
+                              tmp_epub.unlink(missing_ok=True)
+                  except Exception as e:
+                      print(f"  خطا در دانلود EPUB: {e}")
+
+              return []
+
+
+          # =========================================================
+          # منبع محلی (در صورت قرار دادن فایل در پوشه raw_db/)
+          # =========================================================
+
+          def parse_docx_file(docx_path: Path) -> list[dict]:
+              print(f"\n[DOCX] در حال پردازش فایل ورد: {docx_path.name}")
+              items = []
+              try:
+                  with zipfile.ZipFile(docx_path, "r") as z:
+                      xml_bytes = z.read("word/document.xml")
+                  root = ET.fromstring(xml_bytes)
+                  ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+                  cur_title = ""
+                  cur_paras = []
+                  counter = 0
+
+                  def flush():
+                      nonlocal counter
+                      if cur_title and cur_paras:
+                          verses = build_verses_from_paragraphs(cur_paras)
+                          if verses and sum(len(v["ar"]) + len(v["fa"]) for v in verses) >= 40:
+                              counter += 1
+                              items.append({
+                                  "id": f"docx_{counter}",
+                                  "title": cur_title,
+                                  "category": guess_category(cur_title),
+                                  "bab": "مفاتیح الجنان",
+                                  "verses": verses,
+                              })
+
+                  for p in root.findall(".//w:p", ns):
+                      texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
+                      txt = clean_text("".join(texts))
+                      if not txt or not has_fa_ar(txt):
+                          continue
+                      pstyle = p.find(".//w:pStyle", ns)
+                      style_val = pstyle.attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val", "") if pstyle is not None else ""
+                      is_heading = ("heading" in style_val.lower() or "title" in style_val.lower()) or (
+                          len(txt) <= 70 and any(txt.startswith(k) for k in ["دعای ", "زیارت ", "اعمال ", "نماز ", "تعقیب", "مناجات ", "باب "])
+                      )
+                      if is_heading:
+                          flush()
+                          cur_title = txt
+                          cur_paras = []
+                      else:
+                          if not cur_title:
+                              cur_title = "مقدمه مفاتیح الجنان"
+                          cur_paras.append(txt)
+                  flush()
+              except Exception as e:
+                  print(f"  خطا در پردازش DOCX: {e}")
+              return items
+
+
+          def scan_local_raw_db() -> list[dict]:
+              if not RAW_LOCAL_DIR.exists():
+                  return []
+              best = []
+              for p in sorted(RAW_LOCAL_DIR.rglob("*")):
+                  if not p.is_file():
+                      continue
+                  ext = p.suffix.lower()
+                  found = []
+                  if ext == ".epub":
+                      found = parse_epub_file(p)
+                  elif ext == ".docx":
+                      found = parse_docx_file(p)
+                  elif ext == ".json":
+                      try:
+                          data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                          if isinstance(data, list):
+                              found = data
+                      except Exception:
+                          pass
+                  if len(found) > len(best):
+                      best = found
+              return best
+
+
+          def deduplicate(items: list[dict]) -> list[dict]:
+              seen = set()
+              out = []
+              for item in items:
+                  key = normalize_simple(item.get("title", ""))
+                  if not key or key in seen:
+                      continue
+                  seen.add(key)
+                  out.append(item)
+              return out
+
+
+          def main():
+              dataset: list[dict] = []
+              source_name = ""
+
+              # اولویت ۱: فایل محلی در پوشه raw_db (EPUB / DOCX / JSON)
+              local_items = scan_local_raw_db()
+              if len(local_items) >= 30:
+                  dataset = local_items
+                  source_name = "raw_db (فایل محلی)"
+
+              # اولویت ۲: دریافت کامل مفاتیح از erfan.ir (با ترجمه استاد انصاریان)
+              if len(dataset) < 40:
+                  erfan_items = crawl_erfan_mafatih()
+                  if len(erfan_items) > len(dataset):
+                      dataset = erfan_items
+                      source_name = "erfan.ir (ترجمه استاد انصاریان)"
+
+              # اولویت ۳: دریافت فایل EPUB مفاتیح از کتابخانه قائمیه (lohedana.ir)
+              if len(dataset) < 40:
+                  lohe_items = fetch_lohedana_epub()
+                  if len(lohe_items) > len(dataset):
+                      dataset = lohe_items
+                      source_name = "lohedana.ir (کتابخانه قائمیه)"
+
+              dataset = deduplicate(dataset)
+
+              if len(dataset) < 30:
+                  print("\n========================================================")
+                  print(f"[خطا] فقط {len(dataset)} مورد استخراج شد؛ ساخت APK متوقف شد تا فایل خالی تولید نشود.")
+                  print("اگر سرورهای ایران از سمت گیت‌هاب قابل دسترس نبودند:")
+                  print("فایل EPUB مفاتیح را از https://lohedana.ir/books/10831 دانلود کرده")
+                  print("و در پوشه raw_db/ در مخزن گیت‌هاب آپلود کنید، سپس Run workflow بزنید.")
+                  print("========================================================")
+                  sys.exit(1)
+
+              OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+              OUTPUT_FILE.write_text(json.dumps(dataset, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+              size_mb = OUTPUT_FILE.stat().st_size / (1024 * 1024)
+
+              print("\n=========================================")
+              print(f"موفقیت کامل! منبع: {source_name}")
+              print(f"تعداد کل دعاها و اعمال: {len(dataset)}")
+              print(f"حجم دیتابیس آفلاین: {size_mb:.2f} مگابایت")
+              print("نمونه ۱۰ عنوان اول:")
+              for s in dataset[:10]:
+                  print(f"  • [{s['category']}] {s['title']}")
+              print("=========================================")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF_SCRIPTS_BUILD_MAFATIH_DB_PY
+
+          cat << 'EOF_WWW_INDEX_HTML' > www/index.html
+          <!DOCTYPE html>
+          <html lang="fa" dir="rtl">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+            <title>مفاتیح الجنان آفلاین</title>
+            <link rel="stylesheet" href="style.css">
+          </head>
+          <body data-theme="light">
+
+            <header class="app-header" id="mainHeader">
+              <div class="header-top">
+                <h1 class="app-title">مفاتیح الجنان</h1>
+                <div class="header-actions">
+                  <button id="themeCycleBtn" class="icon-btn" title="تغییر تم">☀️</button>
+                  <button id="openAddModalBtn" class="icon-btn primary-pill">+ دعای جدید</button>
+                </div>
+              </div>
+
+              <div class="search-box" id="searchContainer">
+                <input type="search" id="searchInput" placeholder="جستجو در نام دعا، باب یا متن..." autocomplete="off">
+                <button id="clearSearchBtn" class="clear-btn hidden">✕</button>
+              </div>
+
+              <div class="category-chips" id="categoryChips">
+                <button class="chip active" data-cat="all">همه</button>
+                <button class="chip" data-cat="دعاها">دعاها</button>
+                <button class="chip" data-cat="زیارات">زیارات</button>
+                <button class="chip" data-cat="تعقیبات">تعقیبات</button>
+                <button class="chip" data-cat="اعمال">اعمال و ماه‌ها</button>
+                <button class="chip" data-cat="شخصی">دعاهای من</button>
+              </div>
+            </header>
+
+            <main class="main-content" id="mainView">
+              <div id="statusBar" class="status-bar">در حال بارگذاری دعاها...</div>
+              <div id="duaList" class="dua-list"></div>
+
+              <section id="settingsPanel" class="settings-panel hidden">
+                <div class="card">
+                  <h3>پشتیبان‌گیری و انتقال اطلاعات شخصی</h3>
+                  <p class="muted">دعاهایی که خودت اضافه کرده‌ای و فهرست موارد دلخواهت را می‌توانی در یک فایل ذخیره کنی تا هیچ‌وقت پاک نشوند.</p>
+                  <div class="btn-row">
+                    <button id="exportBackupBtn" class="btn btn-primary">خروجی پشتیبان (JSON)</button>
+                    <label class="btn btn-outline file-label">
+                      بازیابی پشتیبان
+                      <input type="file" id="importBackupInput" accept=".json" hidden>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <h3>بروزرسانی یا ورود دیتابیس مفاتیح</h3>
+                  <p class="muted">اگر فایل JSON جداگانه از مفاتیح یا مجموعه دعا داشتی، می‌توانی اینجا آفلاین به برنامه اضافه کنی.</p>
+                  <label class="btn btn-outline file-label full-width">
+                    وارد کردن فایل دعاها (JSON)
+                    <input type="file" id="importDbInput" accept=".json" hidden>
+                  </label>
+                </div>
+
+                <div class="card">
+                  <h3>وضعیت حافظه</h3>
+                  <ul class="stats-list" id="statsList">
+                    <li>کل دعاهای موجود: <strong id="statTotal">0</strong></li>
+                    <li>دعاهای شخصی من: <strong id="statCustom">0</strong></li>
+                    <li>موارد دلخواه: <strong id="statFav">0</strong></li>
+                  </ul>
+                </div>
+              </section>
+            </main>
+
+            <section id="readerView" class="reader-view hidden">
+              <header class="reader-header">
+                <button id="closeReaderBtn" class="icon-btn">→ بازگشت</button>
+                <h2 id="readerTitle" class="reader-title">عنوان دعا</h2>
+                <div class="reader-top-actions">
+                  <button id="readerFavBtn" class="icon-btn" title="افزودن به دلخواه">☆</button>
+                  <button id="readerEditBtn" class="icon-btn hidden" title="ویرایش دعای شخصی">✎</button>
+                  <button id="readerDeleteBtn" class="icon-btn danger hidden" title="حذف دعای شخصی">🗑</button>
+                </div>
+              </header>
+
+              <div class="reader-toolbar">
+                <div class="font-controls">
+                  <button id="fontDecBtn" class="tool-btn" aria-label="کوچک کردن فونت">الف−</button>
+                  <span id="fontSizeLabel" class="font-label">22</span>
+                  <button id="fontIncBtn" class="tool-btn" aria-label="بزرگ کردن فونت">الف+</button>
+                </div>
+
+                <button id="toggleTransBtn" class="tool-btn active">ترجمه</button>
+                <button id="readerThemeBtn" class="tool-btn">تم</button>
+                <button id="wakeLockBtn" class="tool-btn" title="جلوگیری از خاموش شدن صفحه">💡 بیدار</button>
+              </div>
+
+              <article id="readerBody" class="reader-body">
+                <div id="readerMeta" class="reader-meta"></div>
+                <div id="readerContent" class="reader-content"></div>
+              </article>
+
+              <div class="zikr-bar" id="zikrBar">
+                <button id="zikrTapBtn" class="zikr-tap">
+                  <span>ذکرشمار</span>
+                  <strong id="zikrCount">0</strong>
+                </button>
+                <button id="zikrResetBtn" class="zikr-reset" title="صفر کردن">↺</button>
+              </div>
+            </section>
+
+            <div id="duaModal" class="modal hidden">
+              <div class="modal-backdrop" id="modalBackdrop"></div>
+              <div class="modal-card">
+                <div class="modal-header">
+                  <h3 id="modalTitle">افزودن دعای جدید</h3>
+                  <button id="closeModalBtn" class="icon-btn">✕</button>
+                </div>
+                <form id="customDuaForm" class="modal-form">
+                  <input type="hidden" id="editDuaId">
+
+                  <label>عنوان دعا *
+                    <input type="text" id="duaTitleInput" required placeholder="مثلاً: دعای فرج یا دعای شخصی من">
+                  </label>
+
+                  <label>دسته‌بندی
+                    <select id="duaCategoryInput">
+                      <option value="شخصی">دعاهای من</option>
+                      <option value="دعاها">دعاها</option>
+                      <option value="زیارات">زیارات</option>
+                      <option value="تعقیبات">تعقیبات</option>
+                      <option value="اعمال">اعمال و ماه‌ها</option>
+                    </select>
+                  </label>
+
+                  <label>متن عربی (یا متن اصلی) *
+                    <textarea id="duaArabicInput" rows="5" required placeholder="متن عربی دعا را اینجا وارد یا پیست کن..."></textarea>
+                  </label>
+
+                  <label>ترجمه فارسی یا توضیحات (اختیاری)
+                    <textarea id="duaTransInput" rows="4" placeholder="ترجمه فارسی..."></textarea>
+                  </label>
+
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="duaFavCheck" checked>
+                    <span>مستقیم به فهرست موارد دلخواه هم اضافه شود</span>
+                  </label>
+
+                  <div class="modal-actions">
+                    <button type="submit" class="btn btn-primary full-width">ذخیره دعا</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <nav class="bottom-nav" id="bottomNav">
+              <button class="nav-btn active" data-tab="all">
+                <span class="nav-icon">📖</span>
+                <span>فهرست اصلی</span>
+              </button>
+              <button class="nav-btn" data-tab="favorites">
+                <span class="nav-icon">★</span>
+                <span>موارد دلخواه</span>
+              </button>
+              <button class="nav-btn" data-tab="custom">
+                <span class="nav-icon">✎</span>
+                <span>دعاهای من</span>
+              </button>
+              <button class="nav-btn" data-tab="settings">
+                <span class="nav-icon">⚙</span>
+                <span>پشتیبان</span>
+              </button>
+            </nav>
+
+            <div id="toast" class="toast hidden"></div>
+
+            <script src="app.js"></script>
+          </body>
+          </html>
+          EOF_WWW_INDEX_HTML
+
+          cat << 'EOF_WWW_STYLE_CSS' > www/style.css
+          /* Mafatih Offline Styles */
+          :root {
+            --bg: #f7f5f0;
+            --surface: #ffffff;
+            --surface-alt: #efece4;
+            --text: #1f2421;
+            --text-muted: #666c68;
+            --border: #e2ddd2;
+            --primary: #0b4a36;
+            --primary-soft: #e3f1ec;
+            --primary-text: #ffffff;
+            --accent: #c48a1d;
+            --danger: #c0392b;
+            --shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+            --dua-font-size: 22px;
+            --trans-font-size: 16px;
+          }
+
+          body[data-theme="sepia"] {
+            --bg: #f4ecd8;
+            --surface: #fbf6e9;
+            --surface-alt: #eadfc5;
+            --text: #3b2f22;
+            --text-muted: #78644f;
+            --border: #dfd1b4;
+            --primary: #7c4f1d;
+            --primary-soft: #efe3cb;
+            --primary-text: #ffffff;
+            --accent: #b37412;
+          }
+
+          body[data-theme="dark"] {
+            --bg: #000000;
+            --surface: #121514;
+            --surface-alt: #1d2220;
+            --text: #eaece9;
+            --text-muted: #98a29d;
+            --border: #262d2a;
+            --primary: #2da87c;
+            --primary-soft: #143328;
+            --primary-text: #041710;
+            --accent: #e5b243;
+            --danger: #e05a4d;
+            --shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+          }
+
+          * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+          html, body {
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            background: var(--bg);
+            color: var(--text);
+            font-family: "Vazirmatn", "IRANSans", "Segoe UI", Tahoma, sans-serif;
+            line-height: 1.6;
+            overflow-x: hidden;
+            transition: background-color 0.2s ease, color 0.2s ease;
+          }
+
+          .hidden { display: none !important; }
+
+          .app-header {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+            padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+            box-shadow: var(--shadow);
+          }
+
+          .header-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 10px;
+          }
+
+          .app-title { margin: 0; font-size: 1.2rem; font-weight: 800; color: var(--primary); }
+          .header-actions { display: flex; align-items: center; gap: 8px; }
+
+          .icon-btn {
+            border: 1px solid var(--border);
+            background: var(--surface-alt);
+            color: var(--text);
+            border-radius: 10px;
+            padding: 7px 11px;
+            font-family: inherit;
+            font-size: 0.9rem;
+            font-weight: 600;
+            cursor: pointer;
+            min-height: 38px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+          }
+
+          .icon-btn:active { transform: scale(0.96); }
+
+          .icon-btn.primary-pill {
+            background: var(--primary);
+            color: var(--primary-text);
+            border-color: var(--primary);
+            border-radius: 20px;
+            padding: 7px 14px;
+          }
+
+          .icon-btn.danger { color: var(--danger); }
+
+          .search-box { position: relative; margin-bottom: 10px; }
+
+          .search-box input {
+            width: 100%;
+            padding: 10px 14px 10px 38px;
+            border-radius: 12px;
+            border: 1px solid var(--border);
+            background: var(--bg);
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.95rem;
+            outline: none;
+          }
+
+          .search-box input:focus { border-color: var(--primary); }
+
+          .clear-btn {
+            position: absolute;
+            left: 8px;
+            top: 50%;
+            transform: translateY(-50%);
+            background: transparent;
+            border: none;
+            color: var(--text-muted);
+            font-size: 1rem;
+            padding: 6px;
+            cursor: pointer;
+          }
+
+          .category-chips {
+            display: flex;
+            gap: 8px;
+            overflow-x: auto;
+            padding-bottom: 2px;
+            scrollbar-width: none;
+          }
+
+          .category-chips::-webkit-scrollbar { display: none; }
+
+          .chip {
+            flex: 0 0 auto;
+            padding: 6px 14px;
+            border-radius: 20px;
+            border: 1px solid var(--border);
+            background: var(--bg);
+            color: var(--text-muted);
+            font-family: inherit;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+          }
+
+          .chip.active { background: var(--primary); color: var(--primary-text); border-color: var(--primary); }
+
+          .main-content {
+            padding: 10px 12px calc(86px + env(safe-area-inset-bottom));
+            max-width: 760px;
+            margin: 0 auto;
+          }
+
+          .status-bar { font-size: 0.82rem; color: var(--text-muted); margin: 2px 4px 10px; }
+          .dua-list { display: flex; flex-direction: column; gap: 10px; }
+
+          .dua-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 13px 14px;
+            box-shadow: var(--shadow);
+            cursor: pointer;
+            transition: transform 0.12s ease;
+          }
+
+          .dua-item:active { transform: scale(0.985); }
+          .dua-item-main { flex: 1; min-width: 0; }
+          .dua-item-title { font-size: 1rem; font-weight: 700; color: var(--text); margin-bottom: 4px; word-break: break-word; }
+
+          .dua-item-meta {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+          }
+
+          .badge { background: var(--surface-alt); color: var(--text-muted); padding: 2px 8px; border-radius: 8px; font-size: 0.74rem; }
+          .badge-custom { background: var(--primary-soft); color: var(--primary); font-weight: 700; }
+
+          .fav-toggle-btn {
+            background: transparent;
+            border: none;
+            font-size: 1.45rem;
+            line-height: 1;
+            padding: 8px;
+            color: var(--text-muted);
+            cursor: pointer;
+            flex-shrink: 0;
+          }
+
+          .fav-toggle-btn.is-fav { color: var(--accent); }
+
+          .empty-state {
+            text-align: center;
+            padding: 40px 20px;
+            color: var(--text-muted);
+            background: var(--surface);
+            border: 1px dashed var(--border);
+            border-radius: 16px;
+          }
+
+          .settings-panel { display: flex; flex-direction: column; gap: 12px; }
+
+          .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 16px;
+            box-shadow: var(--shadow);
+          }
+
+          .card h3 { margin: 0 0 8px; font-size: 1rem; color: var(--primary); }
+          .muted { color: var(--text-muted); font-size: 0.88rem; margin: 0 0 14px; }
+          .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+
+          .btn {
+            border-radius: 12px;
+            padding: 11px 16px;
+            font-family: inherit;
+            font-size: 0.92rem;
+            font-weight: 700;
+            cursor: pointer;
+            text-align: center;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            border: 1px solid transparent;
+            flex: 1;
+          }
+
+          .btn-primary { background: var(--primary); color: var(--primary-text); }
+          .btn-outline { background: var(--bg); color: var(--text); border-color: var(--border); }
+          .full-width { width: 100%; }
+          .stats-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; font-size: 0.92rem; }
+
+          .reader-view {
+            position: fixed;
+            inset: 0;
+            z-index: 50;
+            background: var(--bg);
+            display: flex;
+            flex-direction: column;
+          }
+
+          .reader-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+          }
+
+          .reader-title {
+            margin: 0;
+            flex: 1;
+            font-size: 1rem;
+            font-weight: 800;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            text-align: center;
+          }
+
+          .reader-top-actions { display: flex; align-items: center; gap: 6px; }
+          #readerFavBtn.is-fav { color: var(--accent); border-color: var(--accent); }
+
+          .reader-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 8px 12px;
+            background: var(--surface-alt);
+            border-bottom: 1px solid var(--border);
+            overflow-x: auto;
+          }
+
+          .font-controls { display: flex; align-items: center; gap: 6px; }
+          .font-label { min-width: 28px; text-align: center; font-size: 0.85rem; font-weight: 700; color: var(--text-muted); }
+
+          .tool-btn {
+            border: 1px solid var(--border);
+            background: var(--surface);
+            color: var(--text);
+            border-radius: 10px;
+            padding: 6px 11px;
+            font-family: inherit;
+            font-size: 0.84rem;
+            font-weight: 700;
+            cursor: pointer;
+            white-space: nowrap;
+            min-height: 34px;
+          }
+
+          .tool-btn.active { background: var(--primary); color: var(--primary-text); border-color: var(--primary); }
+
+          .reader-body {
+            flex: 1;
+            overflow-y: auto;
+            padding: 18px 16px calc(95px + env(safe-area-inset-bottom));
+            max-width: 800px;
+            width: 100%;
+            margin: 0 auto;
+          }
+
+          .reader-meta {
+            font-size: 0.82rem;
+            color: var(--text-muted);
+            margin-bottom: 16px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid var(--border);
+          }
+
+          .verse-block { margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px dashed var(--border); }
+          .verse-block:last-child { border-bottom: none; }
+
+          .arabic-text {
+            font-family: "Amiri", "Noto Naskh Arabic", "Droid Arabic Naskh", "Traditional Arabic", serif;
+            font-size: var(--dua-font-size);
+            line-height: 2.25;
+            color: var(--text);
+            text-align: justify;
+            word-spacing: 2px;
+            white-space: pre-line;
+          }
+
+          .trans-text { margin-top: 8px; font-size: var(--trans-font-size); line-height: 1.9; color: var(--text-muted); white-space: pre-line; }
+          .reader-content.hide-trans .trans-text { display: none; }
+
+          .zikr-bar {
+            position: fixed;
+            bottom: calc(14px + env(safe-area-inset-bottom));
+            left: 16px;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            z-index: 60;
+          }
+
+          .zikr-tap {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            background: var(--primary);
+            color: var(--primary-text);
+            border: none;
+            border-radius: 28px;
+            padding: 10px 18px;
+            font-family: inherit;
+            font-size: 0.95rem;
+            font-weight: 700;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+            cursor: pointer;
+          }
+
+          .zikr-tap strong { font-size: 1.15rem; min-width: 24px; text-align: center; }
+          .zikr-tap:active { transform: scale(0.95); }
+
+          .zikr-reset {
+            width: 42px;
+            height: 42px;
+            border-radius: 50%;
+            border: 1px solid var(--border);
+            background: var(--surface);
+            color: var(--text);
+            font-size: 1.1rem;
+            cursor: pointer;
+            box-shadow: var(--shadow);
+          }
+
+          .modal { position: fixed; inset: 0; z-index: 80; display: flex; align-items: flex-end; justify-content: center; }
+          .modal-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.55); }
+
+          .modal-card {
+            position: relative;
+            z-index: 1;
+            width: 100%;
+            max-width: 560px;
+            max-height: 90vh;
+            overflow-y: auto;
+            background: var(--surface);
+            border-radius: 20px 20px 0 0;
+            padding: 16px 16px calc(20px + env(safe-area-inset-bottom));
+            box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.25);
+          }
+
+          .modal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+          .modal-header h3 { margin: 0; font-size: 1.05rem; color: var(--primary); }
+          .modal-form { display: flex; flex-direction: column; gap: 12px; }
+          .modal-form label { display: flex; flex-direction: column; gap: 5px; font-size: 0.88rem; font-weight: 600; color: var(--text); }
+
+          .modal-form input[type="text"],
+          .modal-form select,
+          .modal-form textarea {
+            width: 100%;
+            padding: 10px 12px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--bg);
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.95rem;
+            outline: none;
+          }
+
+          .modal-form textarea { resize: vertical; line-height: 1.8; }
+          .modal-form input:focus, .modal-form select:focus, .modal-form textarea:focus { border-color: var(--primary); }
+          .checkbox-row { flex-direction: row !important; align-items: center; gap: 10px !important; font-weight: 500 !important; cursor: pointer; }
+          .checkbox-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--primary); }
+
+          .bottom-nav {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            z-index: 30;
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            background: var(--surface);
+            border-top: 1px solid var(--border);
+            padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+          }
+
+          .nav-btn {
+            border: none;
+            background: transparent;
+            color: var(--text-muted);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 2px;
+            padding: 6px 4px;
+            font-family: inherit;
+            font-size: 0.74rem;
+            font-weight: 600;
+            cursor: pointer;
+            border-radius: 10px;
+          }
+
+          .nav-icon { font-size: 1.2rem; line-height: 1.2; }
+          .nav-btn.active { color: var(--primary); background: var(--primary-soft); }
+
+          .toast {
+            position: fixed;
+            bottom: calc(82px + env(safe-area-inset-bottom));
+            left: 50%;
+            transform: translateX(-50%);
+            background: #222;
+            color: #fff;
+            padding: 10px 18px;
+            border-radius: 24px;
+            font-size: 0.86rem;
+            z-index: 100;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+            white-space: nowrap;
+          }
+          EOF_WWW_STYLE_CSS
+
+          cat << 'EOF_WWW_APP_JS' > www/app.js
+          (() => {
+            'use strict';
+
+            const STORAGE_KEYS = {
+              CUSTOM_DUAS: 'mafatih_custom_duas_v1',
+              FAVORITES: 'mafatih_favorites_v1',
+              SETTINGS: 'mafatih_settings_v1',
+              SCROLL_POS: 'mafatih_scroll_pos_v1'
+            };
+
+            const IDB_NAME = 'MafatihOfflineDB';
+            const IDB_STORE = 'imported_data';
+            const PAGE_SIZE = 60;
+
+            const state = {
+              baseDuas: [],
+              importedDuas: [],
+              customDuas: [],
+              favorites: new Set(),
+              scrollPositions: {},
+              settings: { theme: 'light', fontSize: 22, showTranslation: true },
+              activeTab: 'all',
+              activeCategory: 'all',
+              searchQuery: '',
+              filteredList: [],
+              renderedCount: 0,
+              currentDuaId: null,
+              zikrCount: 0,
+              wakeLockSentinel: null,
+              wakeLockWanted: false
+            };
+
+            const el = {
+              body: document.body,
+              themeCycleBtn: document.getElementById('themeCycleBtn'),
+              openAddModalBtn: document.getElementById('openAddModalBtn'),
+              searchContainer: document.getElementById('searchContainer'),
+              searchInput: document.getElementById('searchInput'),
+              clearSearchBtn: document.getElementById('clearSearchBtn'),
+              categoryChips: document.getElementById('categoryChips'),
+              statusBar: document.getElementById('statusBar'),
+              duaList: document.getElementById('duaList'),
+              settingsPanel: document.getElementById('settingsPanel'),
+              exportBackupBtn: document.getElementById('exportBackupBtn'),
+              importBackupInput: document.getElementById('importBackupInput'),
+              importDbInput: document.getElementById('importDbInput'),
+              statTotal: document.getElementById('statTotal'),
+              statCustom: document.getElementById('statCustom'),
+              statFav: document.getElementById('statFav'),
+              readerView: document.getElementById('readerView'),
+              closeReaderBtn: document.getElementById('closeReaderBtn'),
+              readerTitle: document.getElementById('readerTitle'),
+              readerFavBtn: document.getElementById('readerFavBtn'),
+              readerEditBtn: document.getElementById('readerEditBtn'),
+              readerDeleteBtn: document.getElementById('readerDeleteBtn'),
+              fontDecBtn: document.getElementById('fontDecBtn'),
+              fontIncBtn: document.getElementById('fontIncBtn'),
+              fontSizeLabel: document.getElementById('fontSizeLabel'),
+              toggleTransBtn: document.getElementById('toggleTransBtn'),
+              readerThemeBtn: document.getElementById('readerThemeBtn'),
+              wakeLockBtn: document.getElementById('wakeLockBtn'),
+              readerBody: document.getElementById('readerBody'),
+              readerMeta: document.getElementById('readerMeta'),
+              readerContent: document.getElementById('readerContent'),
+              zikrTapBtn: document.getElementById('zikrTapBtn'),
+              zikrCount: document.getElementById('zikrCount'),
+              zikrResetBtn: document.getElementById('zikrResetBtn'),
+              duaModal: document.getElementById('duaModal'),
+              modalBackdrop: document.getElementById('modalBackdrop'),
+              modalTitle: document.getElementById('modalTitle'),
+              closeModalBtn: document.getElementById('closeModalBtn'),
+              customDuaForm: document.getElementById('customDuaForm'),
+              editDuaId: document.getElementById('editDuaId'),
+              duaTitleInput: document.getElementById('duaTitleInput'),
+              duaCategoryInput: document.getElementById('duaCategoryInput'),
+              duaArabicInput: document.getElementById('duaArabicInput'),
+              duaTransInput: document.getElementById('duaTransInput'),
+              duaFavCheck: document.getElementById('duaFavCheck'),
+              bottomNav: document.getElementById('bottomNav'),
+              toast: document.getElementById('toast')
+            };
+
+            function normalizeText(str) {
+              if (!str) return '';
+              return String(str)
+                .replace(/[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/g, '')
+                .replace(/[يیى]/g, 'ی')
+                .replace(/[كک]/g, 'ک')
+                .replace(/[أإآٱ]/g, 'ا')
+                .replace(/ة/g, 'ه')
+                .replace(/ؤ/g, 'و')
+                .replace(/ئ/g, 'ی')
+                .toLowerCase()
+                .trim();
+            }
+
+            function escapeHtml(str) {
+              if (!str) return '';
+              return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+            }
+
+            let toastTimer = null;
+            function showToast(msg) {
+              el.toast.textContent = msg;
+              el.toast.classList.remove('hidden');
+              clearTimeout(toastTimer);
+              toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 2600);
+            }
+
+            function safeJsonParse(raw, fallback) {
+              try { return raw ? JSON.parse(raw) : fallback; } catch { return fallback; }
+            }
+
+            function standardizeDuaItem(raw, index, sourceTag) {
+              if (!raw || typeof raw !== 'object') return null;
+              const title = String(raw.title || raw.name || raw.subject || `دعای ${index + 1}`).trim();
+              const id = String(raw.id || `${sourceTag}_${index}`);
+              const category = mapCategory(raw.category || raw.type || raw.bab || raw.section || '', sourceTag === 'custom');
+              const bab = String(raw.bab || raw.section || raw.subtitle || '').trim();
+
+              let verses = [];
+              if (Array.isArray(raw.verses) && raw.verses.length > 0) {
+                verses = raw.verses.map(v => ({
+                  ar: String(v.ar || v.arabic || v.text || '').trim(),
+                  fa: String(v.fa || v.translation || v.persian || '').trim()
+                })).filter(v => v.ar || v.fa);
+              } else {
+                const arRaw = String(raw.arabic || raw.text || raw.body || raw.content || '').trim();
+                const faRaw = String(raw.translation || raw.persian || raw.fa || raw.meaning || '').trim();
+                verses = pairParagraphs(arRaw, faRaw);
+              }
+
+              if (!title && verses.length === 0) return null;
+              const searchableBody = verses.slice(0, 6).map(v => `${v.ar} ${v.fa}`).join(' ');
+
+              return {
+                id, title, category, bab, verses,
+                isCustom: sourceTag === 'custom' || Boolean(raw.isCustom),
+                _searchTitle: normalizeText(`${title} ${bab} ${category}`),
+                _searchBody: normalizeText(searchableBody)
+              };
+            }
+
+            function pairParagraphs(arText, faText) {
+              if (!arText && !faText) return [];
+              const arLines = arText ? arText.split(/\n+/).map(s => s.trim()).filter(Boolean) : [];
+              const faLines = faText ? faText.split(/\n+/).map(s => s.trim()).filter(Boolean) : [];
+              if (arLines.length > 1 && arLines.length === faLines.length) {
+                return arLines.map((ar, i) => ({ ar, fa: faLines[i] }));
+              }
+              if (arLines.length > 1 && faLines.length === 0) {
+                return arLines.map(ar => ({ ar, fa: '' }));
+              }
+              return [{ ar: arText, fa: faText }];
+            }
+
+            function mapCategory(rawCat, isCustom) {
+              if (isCustom && !rawCat) return 'شخصی';
+              const norm = normalizeText(rawCat);
+              if (norm.includes('شخص')) return 'شخصی';
+              if (norm.includes('زیار')) return 'زیارات';
+              if (norm.includes('تعقیب') || norm.includes('نماز')) return 'تعقیبات';
+              if (norm.includes('اعمال') || norm.includes('ماه') || norm.includes('رمضان') || norm.includes('رجب') || norm.includes('شعبان')) return 'اعمال';
+              if (norm.includes('دعا') || norm.includes('مناجات')) return 'دعاها';
+              return isCustom ? 'شخصی' : 'دعاها';
+            }
+
+            function openIDB() {
+              return new Promise((resolve, reject) => {
+                if (!window.indexedDB) return resolve(null);
+                const req = indexedDB.open(IDB_NAME, 1);
+                req.onupgradeneeded = (e) => {
+                  const db = e.target.result;
+                  if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+            }
+
+            async function saveImportedDbToIDB(items) {
+              const db = await openIDB();
+              if (!db) return;
+              return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).put(items, 'external_mafatih');
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+              });
+            }
+
+            async function loadImportedDbFromIDB() {
+              try {
+                const db = await openIDB();
+                if (!db) return [];
+                return await new Promise((resolve) => {
+                  const tx = db.transaction(IDB_STORE, 'readonly');
+                  const req = tx.objectStore(IDB_STORE).get('external_mafatih');
+                  req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+                  req.onerror = () => resolve([]);
+                });
+              } catch { return []; }
+            }
+
+            function loadUserState() {
+              const savedSettings = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SETTINGS), {});
+              state.settings = { ...state.settings, ...savedSettings };
+              const savedFavs = safeJsonParse(localStorage.getItem(STORAGE_KEYS.FAVORITES), []);
+              state.favorites = new Set(Array.isArray(savedFavs) ? savedFavs : []);
+              const savedCustom = safeJsonParse(localStorage.getItem(STORAGE_KEYS.CUSTOM_DUAS), []);
+              state.customDuas = (Array.isArray(savedCustom) ? savedCustom : [])
+                .map((item, idx) => standardizeDuaItem(item, idx, 'custom')).filter(Boolean);
+              state.scrollPositions = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SCROLL_POS), {});
+            }
+
+            function saveSettings() { localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(state.settings)); }
+            function saveFavorites() { localStorage.setItem(STORAGE_KEYS.FAVORITES, JSON.stringify([...state.favorites])); updateStats(); }
+            function saveCustomDuas() {
+              const clean = state.customDuas.map(d => ({
+                id: d.id, title: d.title, category: d.category, bab: d.bab, verses: d.verses, isCustom: true
+              }));
+              localStorage.setItem(STORAGE_KEYS.CUSTOM_DUAS, JSON.stringify(clean));
+              updateStats();
+            }
+            function saveScrollPos(duaId, pos) {
+              state.scrollPositions[duaId] = Math.round(pos);
+              localStorage.setItem(STORAGE_KEYS.SCROLL_POS, JSON.stringify(state.scrollPositions));
+            }
+
+            function extractArrayFromJson(json) {
+              if (Array.isArray(json)) return json;
+              if (json && typeof json === 'object') {
+                if (Array.isArray(json.items)) return json.items;
+                if (Array.isArray(json.duas)) return json.duas;
+                if (Array.isArray(json.data)) return json.data;
+              }
+              return [];
+            }
+
+            async function loadAllDatabases() {
+              let fetchedBase = [];
+              try {
+                const res = await fetch('data/mafatih.json', { cache: 'no-cache' });
+                if (res.ok) {
+                  const json = await res.json();
+                  const rawList = extractArrayFromJson(json);
+                  if (rawList.length > 0) {
+                    fetchedBase = rawList.map((item, idx) => standardizeDuaItem(item, idx, 'base')).filter(Boolean);
+                  }
+                }
+              } catch (err) {
+                el.statusBar.textContent = 'خطا در خواندن فایل دیتابیس مفاتیح';
+              }
+
+              state.baseDuas = fetchedBase;
+              const rawImported = await loadImportedDbFromIDB();
+              state.importedDuas = rawImported.map((item, idx) => standardizeDuaItem(item, idx, 'imp')).filter(Boolean);
+              updateStats();
+              applyFiltersAndRender();
+            }
+
+            function getAllDuas() { return [...state.customDuas, ...state.importedDuas, ...state.baseDuas]; }
+            function findDuaById(id) { return getAllDuas().find(d => d.id === id) || null; }
+
+            function applySettingsUI() {
+              const theme = state.settings.theme;
+              el.body.setAttribute('data-theme', theme);
+              const themeIcons = { light: '☀️', sepia: '📜', dark: '🌙' };
+              const themeLabels = { light: 'تم روشن', sepia: 'تم کاغذی', dark: 'تم شب' };
+              el.themeCycleBtn.textContent = themeIcons[theme] || '☀️';
+              el.readerThemeBtn.textContent = themeLabels[theme] || 'تم';
+
+              const size = state.settings.fontSize;
+              const transSize = Math.max(13, Math.round(size * 0.72));
+              document.documentElement.style.setProperty('--dua-font-size', `${size}px`);
+              document.documentElement.style.setProperty('--trans-font-size', `${transSize}px`);
+              el.fontSizeLabel.textContent = String(size);
+
+              el.readerContent.classList.toggle('hide-trans', !state.settings.showTranslation);
+              el.toggleTransBtn.classList.toggle('active', state.settings.showTranslation);
+            }
+
+            function cycleTheme() {
+              const order = ['light', 'sepia', 'dark'];
+              state.settings.theme = order[(order.indexOf(state.settings.theme) + 1) % order.length];
+              saveSettings();
+              applySettingsUI();
+            }
+
+            function changeFontSize(delta) {
+              const next = Math.min(44, Math.max(14, state.settings.fontSize + delta));
+              if (next === state.settings.fontSize) return;
+              state.settings.fontSize = next;
+              saveSettings();
+              applySettingsUI();
+            }
+
+            function updateStats() {
+              el.statTotal.textContent = String(getAllDuas().length);
+              el.statCustom.textContent = String(state.customDuas.length);
+              el.statFav.textContent = String(state.favorites.size);
+            }
+
+            function switchTab(tab) {
+              state.activeTab = tab;
+              el.bottomNav.querySelectorAll('.nav-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tab));
+              const isSettings = tab === 'settings';
+              el.settingsPanel.classList.toggle('hidden', !isSettings);
+              el.duaList.classList.toggle('hidden', isSettings);
+              el.statusBar.classList.toggle('hidden', isSettings);
+              el.searchContainer.classList.toggle('hidden', isSettings);
+              el.categoryChips.classList.toggle('hidden', isSettings || tab === 'custom');
+
+              if (!isSettings) {
+                applyFiltersAndRender();
+                window.scrollTo({ top: 0, behavior: 'instant' });
+              } else {
+                updateStats();
+              }
+            }
+
+            function applyFiltersAndRender() {
+              let list = state.activeTab === 'custom'
+                ? [...state.customDuas]
+                : state.activeTab === 'favorites'
+                  ? getAllDuas().filter(d => state.favorites.has(d.id))
+                  : getAllDuas();
+
+              if (state.activeTab !== 'custom' && state.activeCategory !== 'all') {
+                list = state.activeCategory === 'شخصی'
+                  ? list.filter(d => d.isCustom || d.category === 'شخصی')
+                  : list.filter(d => d.category === state.activeCategory);
+              }
+
+              const q = normalizeText(state.searchQuery);
+              if (q) {
+                const tokens = q.split(/\s+/).filter(Boolean);
+                list = list.filter(d => tokens.every(t => d._searchTitle.includes(t) || d._searchBody.includes(t)));
+              }
+
+              state.filteredList = list;
+              state.renderedCount = 0;
+              el.duaList.innerHTML = '';
+
+              const tabLabel = { all: 'فهرست اصلی', favorites: 'موارد دلخواه', custom: 'دعاهای من' }[state.activeTab] || '';
+              el.statusBar.textContent = `${tabLabel}: ${list.length.toLocaleString('fa-IR')} مورد`;
+
+              if (list.length === 0) {
+                let emptyMsg = 'موردی با این مشخصات پیدا نشد.';
+                if (state.activeTab === 'favorites' && !q) emptyMsg = 'هنوز دعایی به موارد دلخواه اضافه نکرده‌ای. روی ستاره کنار هر دعا بزن تا اینجا ذخیره شود.';
+                else if (state.activeTab === 'custom' && !q) emptyMsg = 'هنوز دعای شخصی ثبت نکرده‌ای. از دکمه «+ دعای جدید» در بالا استفاده کن.';
+                el.duaList.innerHTML = `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
+                return;
+              }
+
+              renderNextChunk();
+            }
+
+            function renderNextChunk() {
+              if (state.renderedCount >= state.filteredList.length) return;
+              const slice = state.filteredList.slice(state.renderedCount, state.renderedCount + PAGE_SIZE);
+              const frag = document.createDocumentFragment();
+
+              slice.forEach(dua => {
+                const isFav = state.favorites.has(dua.id);
+                const card = document.createElement('div');
+                card.className = 'dua-item';
+                card.dataset.id = dua.id;
+                card.innerHTML = `
+                  <div class="dua-item-main">
+                    <div class="dua-item-title">${escapeHtml(dua.title)}</div>
+                    <div class="dua-item-meta">
+                      <span class="badge ${dua.isCustom ? 'badge-custom' : ''}">${escapeHtml(dua.category)}</span>
+                      ${dua.bab ? `<span>${escapeHtml(dua.bab)}</span>` : ''}
+                    </div>
+                  </div>
+                  <button class="fav-toggle-btn ${isFav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(dua.id)}" aria-label="افزودن به دلخواه">
+                    ${isFav ? '★' : '☆'}
+                  </button>
+                `;
+                frag.appendChild(card);
+              });
+
+              el.duaList.appendChild(frag);
+              state.renderedCount += slice.length;
+            }
+
+            function toggleFavorite(duaId) {
+              if (state.favorites.has(duaId)) {
+                state.favorites.delete(duaId);
+                showToast('از موارد دلخواه حذف شد');
+              } else {
+                state.favorites.add(duaId);
+                showToast('به موارد دلخواه اضافه شد ★');
+              }
+              saveFavorites();
+
+              const listBtn = el.duaList.querySelector(`[data-fav-id="${CSS.escape(duaId)}"]`);
+              if (listBtn) {
+                const isFav = state.favorites.has(duaId);
+                listBtn.classList.toggle('is-fav', isFav);
+                listBtn.textContent = isFav ? '★' : '☆';
+              }
+              if (state.currentDuaId === duaId) updateReaderFavBtn(duaId);
+              if (state.activeTab === 'favorites') applyFiltersAndRender();
+            }
+
+            function openReader(duaId, pushHistory = true) {
+              const dua = findDuaById(duaId);
+              if (!dua) return;
+
+              state.currentDuaId = dua.id;
+              el.readerTitle.textContent = dua.title;
+              el.readerMeta.textContent = [dua.category, dua.bab].filter(Boolean).join(' • ');
+              el.readerEditBtn.classList.toggle('hidden', !dua.isCustom);
+              el.readerDeleteBtn.classList.toggle('hidden', !dua.isCustom);
+              updateReaderFavBtn(dua.id);
+
+              el.readerContent.innerHTML = dua.verses.map(v => `
+                <div class="verse-block">
+                  ${v.ar ? `<div class="arabic-text">${escapeHtml(v.ar)}</div>` : ''}
+                  ${v.fa ? `<div class="trans-text">${escapeHtml(v.fa)}</div>` : ''}
+                </div>
+              `).join('') || '<div class="empty-state">متنی برای این دعا ثبت نشده است.</div>';
+
+              el.readerView.classList.remove('hidden');
+              const savedScroll = state.scrollPositions[dua.id] || 0;
+              requestAnimationFrame(() => { el.readerBody.scrollTop = savedScroll; });
+
+              state.zikrCount = 0;
+              el.zikrCount.textContent = '0';
+              if (pushHistory) history.pushState({ view: 'reader', id: dua.id }, '');
+            }
+
+            function closeReader(fromPopState = false) {
+              if (el.readerView.classList.contains('hidden')) return;
+              if (state.currentDuaId) saveScrollPos(state.currentDuaId, el.readerBody.scrollTop);
+              el.readerView.classList.add('hidden');
+              state.currentDuaId = null;
+              releaseWakeLock();
+              if (!fromPopState && history.state && history.state.view === 'reader') history.back();
+            }
+
+            function updateReaderFavBtn(duaId) {
+              const isFav = state.favorites.has(duaId);
+              el.readerFavBtn.classList.toggle('is-fav', isFav);
+              el.readerFavBtn.textContent = isFav ? '★' : '☆';
+            }
+
+            async function requestWakeLock() {
+              if (!('wakeLock' in navigator)) { showToast('این مرورگر از قفل بیدار ماندن صفحه پشتیبانی نمی‌کند'); return; }
+              try {
+                state.wakeLockSentinel = await navigator.wakeLock.request('screen');
+                state.wakeLockWanted = true;
+                el.wakeLockBtn.classList.add('active');
+                state.wakeLockSentinel.addEventListener('release', () => {
+                  if (!state.wakeLockWanted) el.wakeLockBtn.classList.remove('active');
+                });
+                showToast('صفحه نمایش هنگام خواندن روشن می‌ماند');
+              } catch { showToast('فعال‌سازی روشن ماندن صفحه ممکن نشد'); }
+            }
+
+            async function releaseWakeLock() {
+              state.wakeLockWanted = false;
+              el.wakeLockBtn.classList.remove('active');
+              if (state.wakeLockSentinel) {
+                try { await state.wakeLockSentinel.release(); } catch {}
+                state.wakeLockSentinel = null;
+              }
+            }
+
+            function openCustomModal(editId = null) {
+              el.customDuaForm.reset();
+              el.editDuaId.value = '';
+              if (editId) {
+                const dua = state.customDuas.find(d => d.id === editId);
+                if (!dua) return;
+                el.modalTitle.textContent = 'ویرایش دعای شخصی';
+                el.editDuaId.value = dua.id;
+                el.duaTitleInput.value = dua.title;
+                el.duaCategoryInput.value = dua.category || 'شخصی';
+                el.duaArabicInput.value = dua.verses.map(v => v.ar).filter(Boolean).join('\n');
+                el.duaTransInput.value = dua.verses.map(v => v.fa).filter(Boolean).join('\n');
+                el.duaFavCheck.checked = state.favorites.has(dua.id);
+              } else {
+                el.modalTitle.textContent = 'افزودن دعای جدید';
+                el.duaCategoryInput.value = 'شخصی';
+                el.duaFavCheck.checked = true;
+              }
+              el.duaModal.classList.remove('hidden');
+              history.pushState({ view: 'modal' }, '');
+            }
+
+            function closeCustomModal(fromPopState = false) {
+              if (el.duaModal.classList.contains('hidden')) return;
+              el.duaModal.classList.add('hidden');
+              if (!fromPopState && history.state && history.state.view === 'modal') history.back();
+            }
+
+            function handleSaveCustomDua(e) {
+              e.preventDefault();
+              const editId = el.editDuaId.value.trim();
+              const title = el.duaTitleInput.value.trim();
+              const category = el.duaCategoryInput.value || 'شخصی';
+              const arabic = el.duaArabicInput.value.trim();
+              const trans = el.duaTransInput.value.trim();
+              const addToFav = el.duaFavCheck.checked;
+
+              if (!title || !arabic) { showToast('عنوان و متن دعا را وارد کن'); return; }
+
+              const id = editId || `custom_${Date.now()}`;
+              const newDua = standardizeDuaItem({
+                id, title, category, bab: 'ثبت‌شده توسط کاربر', arabic, translation: trans, isCustom: true
+              }, 0, 'custom');
+
+              if (editId) {
+                const idx = state.customDuas.findIndex(d => d.id === editId);
+                if (idx !== -1) state.customDuas[idx] = newDua;
+                showToast('دعا ویرایش شد');
+              } else {
+                state.customDuas.unshift(newDua);
+                showToast('دعای جدید ذخیره شد');
+              }
+
+              if (addToFav) state.favorites.add(id);
+              else state.favorites.delete(id);
+
+              saveCustomDuas();
+              saveFavorites();
+              closeCustomModal();
+              applyFiltersAndRender();
+              if (state.currentDuaId === id) openReader(id, false);
+            }
+
+            function deleteCustomDua(duaId) {
+              const dua = state.customDuas.find(d => d.id === duaId);
+              if (!dua || !confirm(`آیا از حذف «${dua.title}» مطمئن هستی؟`)) return;
+              state.customDuas = state.customDuas.filter(d => d.id !== duaId);
+              state.favorites.delete(duaId);
+              saveCustomDuas();
+              saveFavorites();
+              closeReader();
+              applyFiltersAndRender();
+              showToast('دعا حذف شد');
+            }
+
+            async function exportBackup() {
+              const payload = {
+                app: 'mafatih-offline',
+                exportedAt: new Date().toISOString(),
+                favorites: [...state.favorites],
+                settings: state.settings,
+                customDuas: state.customDuas.map(d => ({
+                  id: d.id, title: d.title, category: d.category, bab: d.bab, verses: d.verses, isCustom: true
+                }))
+              };
+
+              const fileName = `mafatih-backup-${new Date().toISOString().slice(0, 10)}.json`;
+              const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+
+              try {
+                const file = new File([blob], fileName, { type: 'application/json' });
+                if (navigator.canShare && navigator.canShare({ files: [file] })) {
+                  await navigator.share({ title: 'پشتیبان مفاتیح الجنان', files: [file] });
+                  showToast('فایل پشتیبان آماده اشتراک‌گذاری شد');
+                  return;
+                }
+              } catch {}
+
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = fileName;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              URL.revokeObjectURL(url);
+              showToast('فایل پشتیبان دانلود شد');
+            }
+
+            function handleImportBackup(e) {
+              const file = e.target.files[0];
+              if (!file) return;
+              const reader = new FileReader();
+              reader.onload = () => {
+                const data = safeJsonParse(reader.result, null);
+                if (!data || typeof data !== 'object') { showToast('فایل پشتیبان معتبر نیست'); return; }
+                if (Array.isArray(data.favorites)) {
+                  data.favorites.forEach(id => state.favorites.add(String(id)));
+                  saveFavorites();
+                }
+                if (Array.isArray(data.customDuas)) {
+                  const existingIds = new Set(state.customDuas.map(d => d.id));
+                  data.customDuas.forEach((raw, idx) => {
+                    const item = standardizeDuaItem(raw, idx, 'custom');
+                    if (item && !existingIds.has(item.id)) state.customDuas.push(item);
+                  });
+                  saveCustomDuas();
+                }
+                if (data.settings && typeof data.settings === 'object') {
+                  state.settings = { ...state.settings, ...data.settings };
+                  saveSettings();
+                  applySettingsUI();
+                }
+                applyFiltersAndRender();
+                showToast('پشتیبان با موفقیت بازیابی شد');
+              };
+              reader.readAsText(file, 'utf-8');
+              e.target.value = '';
+            }
+
+            function handleImportExternalDb(e) {
+              const file = e.target.files[0];
+              if (!file) return;
+              const reader = new FileReader();
+              reader.onload = async () => {
+                const rawList = extractArrayFromJson(safeJsonParse(reader.result, null));
+                if (rawList.length === 0) { showToast('فرمت فایل دعاها معتبر نیست'); return; }
+                const normalized = rawList.map((item, idx) => standardizeDuaItem(item, idx, 'imp')).filter(Boolean);
+                state.importedDuas = normalized;
+                await saveImportedDbToIDB(rawList);
+                updateStats();
+                applyFiltersAndRender();
+                showToast(`${normalized.length.toLocaleString('fa-IR')} دعا با موفقیت اضافه شد`);
+              };
+              reader.readAsText(file, 'utf-8');
+              e.target.value = '';
+            }
+
+            function bindEvents() {
+              el.themeCycleBtn.addEventListener('click', cycleTheme);
+              el.readerThemeBtn.addEventListener('click', cycleTheme);
+              el.openAddModalBtn.addEventListener('click', () => openCustomModal(null));
+
+              let searchDebounce = null;
+              el.searchInput.addEventListener('input', () => {
+                const val = el.searchInput.value;
+                el.clearSearchBtn.classList.toggle('hidden', !val);
+                clearTimeout(searchDebounce);
+                searchDebounce = setTimeout(() => { state.searchQuery = val; applyFiltersAndRender(); }, 180);
+              });
+
+              el.clearSearchBtn.addEventListener('click', () => {
+                el.searchInput.value = '';
+                el.clearSearchBtn.classList.add('hidden');
+                state.searchQuery = '';
+                applyFiltersAndRender();
+              });
+
+              el.categoryChips.addEventListener('click', (e) => {
+                const btn = e.target.closest('.chip');
+                if (!btn) return;
+                state.activeCategory = btn.dataset.cat;
+                el.categoryChips.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+                btn.classList.add('active');
+                applyFiltersAndRender();
+              });
+
+              el.duaList.addEventListener('click', (e) => {
+                const favBtn = e.target.closest('.fav-toggle-btn');
+                if (favBtn) { e.stopPropagation(); toggleFavorite(favBtn.dataset.favId); return; }
+                const item = e.target.closest('.dua-item');
+                if (item) openReader(item.dataset.id);
+              });
+
+              window.addEventListener('scroll', () => {
+                if (state.activeTab === 'settings') return;
+                if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 400) renderNextChunk();
+              }, { passive: true });
+
+              el.closeReaderBtn.addEventListener('click', () => closeReader(false));
+              el.readerFavBtn.addEventListener('click', () => { if (state.currentDuaId) toggleFavorite(state.currentDuaId); });
+              el.readerEditBtn.addEventListener('click', () => { if (state.currentDuaId) openCustomModal(state.currentDuaId); });
+              el.readerDeleteBtn.addEventListener('click', () => { if (state.currentDuaId) deleteCustomDua(state.currentDuaId); });
+
+              el.fontIncBtn.addEventListener('click', () => changeFontSize(2));
+              el.fontDecBtn.addEventListener('click', () => changeFontSize(-2));
+              el.toggleTransBtn.addEventListener('click', () => {
+                state.settings.showTranslation = !state.settings.showTranslation;
+                saveSettings();
+                applySettingsUI();
+              });
+
+              el.wakeLockBtn.addEventListener('click', () => {
+                if (state.wakeLockWanted) releaseWakeLock();
+                else requestWakeLock();
+              });
+
+              document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && state.wakeLockWanted && !el.readerView.classList.contains('hidden')) {
+                  requestWakeLock();
+                }
+              });
+
+              let scrollTimer = null;
+              el.readerBody.addEventListener('scroll', () => {
+                if (!state.currentDuaId) return;
+                clearTimeout(scrollTimer);
+                scrollTimer = setTimeout(() => saveScrollPos(state.currentDuaId, el.readerBody.scrollTop), 300);
+              }, { passive: true });
+
+              el.zikrTapBtn.addEventListener('click', () => {
+                state.zikrCount += 1;
+                el.zikrCount.textContent = String(state.zikrCount);
+                if (navigator.vibrate) {
+                  const isMilestone = state.zikrCount === 33 || state.zikrCount === 34 || state.zikrCount % 100 === 0;
+                  navigator.vibrate(isMilestone ? 70 : 20);
+                }
+              });
+
+              el.zikrResetBtn.addEventListener('click', () => { state.zikrCount = 0; el.zikrCount.textContent = '0'; });
+              el.closeModalBtn.addEventListener('click', () => closeCustomModal(false));
+              el.modalBackdrop.addEventListener('click', () => closeCustomModal(false));
+              el.customDuaForm.addEventListener('submit', handleSaveCustomDua);
+
+              el.bottomNav.addEventListener('click', (e) => {
+                const btn = e.target.closest('.nav-btn');
+                if (btn) switchTab(btn.dataset.tab);
+              });
+
+              el.exportBackupBtn.addEventListener('click', exportBackup);
+              el.importBackupInput.addEventListener('change', handleImportBackup);
+              el.importDbInput.addEventListener('change', handleImportExternalDb);
+
+              window.addEventListener('popstate', () => {
+                if (!el.duaModal.classList.contains('hidden')) closeCustomModal(true);
+                else if (!el.readerView.classList.contains('hidden')) closeReader(true);
+              });
+            }
+
+            document.addEventListener('DOMContentLoaded', () => {
+              loadUserState();
+              applySettingsUI();
+              bindEvents();
+              loadAllDatabases();
+            });
+          })();
+          EOF_WWW_APP_JS
+
+      - name: 3. نصب Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 4. نصب Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 5. نصب Python و کتابخانه‌های پردازش متن
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 6. دریافت و ساخت دیتابیس کامل مفاتیح (erfan.ir / قائمیه / فایل محلی)
+        run: |
+          pip install --quiet requests beautifulsoup4
+          python scripts/build_mafatih_db.py
+          test -s www/data/mafatih.json
+
+      - name: 7. دانلود فونت‌های آفلاین وزیرمتن و امیری
+        run: |
+          mkdir -p www/fonts
+          curl -fSL "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@33.003/fonts/webfonts/Vazirmatn-Regular.woff2" -o www/fonts/Vazirmatn-Regular.woff2 || true
+          curl -fSL "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@33.003/fonts/webfonts/Vazirmatn-Bold.woff2" -o www/fonts/Vazirmatn-Bold.woff2 || true
+          curl -fSL "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf" -o www/fonts/Amiri-Regular.ttf || true
+
+          if [ -s www/fonts/Vazirmatn-Regular.woff2 ] && [ -s www/fonts/Amiri-Regular.ttf ]; then
+            cat << 'EOF_FONTS' > www/fonts.css
+          @font-face {
+            font-family: "Vazirmatn";
+            src: url("fonts/Vazirmatn-Regular.woff2") format("woff2");
+            font-weight: 400;
+            font-style: normal;
+            font-display: swap;
+          }
+          @font-face {
+            font-family: "Vazirmatn";
+            src: url("fonts/Vazirmatn-Bold.woff2") format("woff2");
+            font-weight: 700;
+            font-style: normal;
+            font-display: swap;
+          }
+          @font-face {
+            font-family: "Amiri";
+            src: url("fonts/Amiri-Regular.ttf") format("truetype");
+            font-weight: 400;
+            font-style: normal;
+            font-display: swap;
+          }
+          EOF_FONTS
+            cat www/fonts.css www/style.css > www/style.tmp && mv www/style.tmp www/style.css
+            rm -f www/fonts.css
+            echo "فونت‌های آفلاین با موفقیت اضافه شدند."
+          else
+            echo "دانلود فونت انجام نشد؛ از فونت‌های پیش‌فرض اندروید استفاده می‌شود."
+          fi
+
+      - name: 8. نصب پکیج‌ها، ساخت آیکون/اسپلش و پروژه اندروید
+        run: |
+          npm install
+          npx cap add android
+          if [ -d "assets" ]; then
+            npx capacitor-assets generate --android \
+              --iconBackgroundColor '#0b4a36' \
+              --iconBackgroundColorDark '#083325' \
+              --splashBackgroundColor '#0b4a36' \
+              --splashBackgroundColorDark '#000000'
+          else
+            echo "پوشه assets پیدا نشد؛ از آیکون پیش‌فرض استفاده می‌شود."
+          fi
+          npx cap sync android
+
+      - name: 9. کامپایل فایل نصبی APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: 10. آپلود فایل APK آماده نصب
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mafatih-Offline-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
